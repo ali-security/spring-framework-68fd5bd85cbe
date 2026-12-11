@@ -19,19 +19,30 @@ package org.springframework.web.reactive.function.server;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.function.Function;
 
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.util.FileCopyUtils;
+
+import static org.junit.Assert.*;
 
 /**
  * @author Arjen Poutsma
  */
 public class PathResourceLookupFunctionTests {
+
+	@Rule
+	public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
 
 	@Test
 	public void normal() throws Exception {
@@ -122,6 +133,80 @@ public class PathResourceLookupFunctionTests {
 						return false;
 					}
 				})
+				.expectComplete()
+				.verify();
+	}
+
+	@Test
+	public void fileSystemResourceWithEncodedName() throws Exception {
+		File staticDir = createStaticDirWithSecretSibling();
+		File file = new File(staticDir, "foo bar.txt");
+		FileCopyUtils.copy("foo".getBytes(StandardCharsets.UTF_8), file);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(staticDir.getAbsolutePath() + "/"));
+		MockServerRequest request = MockServerRequest.builder()
+				.uri(new URI("http://localhost/resources/foo%20bar.txt"))
+				.build();
+		Mono<Resource> result = function.apply(request);
+
+		File expected = file.getCanonicalFile();
+		StepVerifier.create(result)
+				.expectNextMatches(resource -> {
+					try {
+						return expected.equals(resource.getFile().getCanonicalFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	@Test  // CVE-2024-38816
+	public void fileSystemResourceEncodedDuplicateSlashesTraversal() throws Exception {
+		File staticDir = createStaticDirWithSecretSibling();
+		assertTrue(new File(staticDir, "sub").mkdir());
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(staticDir.getAbsolutePath() + "/"));
+
+		// Encoded duplicate slashes used to absorb ".." segments in the cleanPath based check
+		testNoResource(function, "http://localhost/resources/%2F%2F/../secret.txt");
+		testNoResource(function, "http://localhost/resources/%2f%2f/%2e%2e/secret.txt");
+		testNoResource(function, "http://localhost/resources/sub/%2F%2F/../../secret.txt");
+		testNoResource(function, "http://localhost/resources/sub/%2F%2F/%2E%2E/%2E%2E/secret.txt");
+	}
+
+	@Test  // CVE-2024-38816
+	public void fileSystemResourceBackslashTraversal() throws Exception {
+		File staticDir = createStaticDirWithSecretSibling();
+		assertTrue(new File(staticDir, "sub").mkdir());
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(staticDir.getAbsolutePath() + "/"));
+
+		testNoResource(function, "http://localhost/resources/%5C%5C..%5Csecret.txt");
+		testNoResource(function, "http://localhost/resources/%5C/../secret.txt");
+		testNoResource(function, "http://localhost/resources/sub%5C%5C..%5C..%5Csecret.txt");
+		testNoResource(function, "http://localhost/resources/..%5Csecret.txt");
+	}
+
+	private File createStaticDirWithSecretSibling() throws IOException {
+		File root = this.temporaryFolder.newFolder("root");
+		File staticDir = new File(root, "static");
+		assertTrue(staticDir.mkdir());
+		FileCopyUtils.copy("secret".getBytes(StandardCharsets.UTF_8), new File(root, "secret.txt"));
+		return staticDir;
+	}
+
+	private static void testNoResource(PathResourceLookupFunction function, String uri) throws Exception {
+		MockServerRequest request = MockServerRequest.builder()
+				.uri(new URI(uri))
+				.build();
+		Mono<Resource> result = function.apply(request);
+		StepVerifier.create(result)
 				.expectComplete()
 				.verify();
 	}
